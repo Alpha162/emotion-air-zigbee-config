@@ -90,20 +90,19 @@ practical limit). Rename any of them in the HA UI if you prefer something else.
 """
 
 import zigpy.types as t
-from zigpy.quirks import CustomCluster
-from zigpy.quirks.v2.homeassistant import UnitOfTime
 from zigpy.zcl import ClusterType
 from zigpy.zcl.clusters.general import OnOff
 from zigpy.zcl.clusters.measurement import OccupancySensing
 from zigpy.zcl.foundation import (Status, WriteAttributesStatusRecord,
                                   ZCLAttributeDef)
 
+# zha is always importable where this file can load: zha-quirks depends on it and
+# zhaquirks.builder imports it. These are the current homes of all four names; the
+# older zigpy.quirks paths still resolve on zha 2.5 but warn that they are going away.
+from zha.application import EntityType
+from zha.units import UnitOfTime
 from zhaquirks.builder import QuirkBuilder
-
-try:                                    # running inside Home Assistant
-    from zha.application import EntityType
-except ImportError:                     # standalone (linting, CI)
-    from zigpy.quirks.v2 import EntityType
+from zhaquirks.clusters import CustomCluster
 
 MANUFACTURER = "LinknLink"
 MODEL = "eMotion Air"
