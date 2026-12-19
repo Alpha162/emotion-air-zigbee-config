@@ -69,6 +69,12 @@ config block (0xF1nn), so the entities show the device's REAL settings rather th
 the last value written. Reads use those; writes go via the 0xF0nn command path so
 the radar is actually updated and the change persisted to flash.
 
+ZHA does not ask the sensor when it starts or reloads; it reads its own cache. So the
+quirk moves its cached copy of each mirror with every write the device accepts, and
+derives what the entities show from that copy. Without that, a restart would put each
+entity back to the value it had before its last write. A real read of a mirror
+refreshes every entity that depends on it.
+
 Install: put this file in the directory referenced by `custom_quirks_path` in your
 configuration.yaml, e.g.
 
@@ -125,6 +131,56 @@ READ_MAP = {
     0xF014: (0xF11A, lambda v: v),                 # temp/humidity sample interval
     0xFF01: (0xF11C, lambda v: v),                 # lux threshold low  (normal)
     0xFF02: (0xF11E, lambda v: v),                 # lux threshold high (bright)
+}
+
+# The same map turned round: mirror -> every display attribute decoded from it. One read
+# of a mirror, or one write that changes it, has to move all of its views together.
+VIEWS = {
+    mirror: [(attr, decode) for attr, (source, decode) in READ_MAP.items()
+             if source == mirror]
+    for mirror in sorted({source for source, _ in READ_MAP.values()})
+}
+
+
+def _field(mask, shift, fixed=None):
+    """Updater for one field of the packed config byte mirrored at 0xF115.
+
+    Gives None while that byte has never been read: its other fields are unknown then,
+    and an invented byte would be worse than having no mirror at all.
+    """
+    def update(old, value):
+        if old is None:
+            return None
+        new = int(value) if fixed is None else fixed
+        return (int(old) & ~mask & 0xFF) | ((new << shift) & mask)
+    return update
+
+
+# Written attribute -> [(mirror, updater(old mirror value, written value))]: what the
+# firmware does to its config block when it accepts each write. The cached mirrors are
+# moved the same way, so they follow the device instead of going stale until the next
+# real read. ZHA re-reads from cache on every start and reload, so a stale mirror would
+# put the entities back to their values from BEFORE the write, and the lux pair, which
+# is composed from cache, would send a stale threshold to the device.
+WRITE_EFFECTS = {
+    0x0012: [(0xF115, _field(0x78, 3))],                # sensitivity, bits 3-6
+    0xF002: [(0xF115, _field(0x07, 0))],                # frequency, bits 0-2
+    0xF001: [(0xF115, _field(0x80, 7, fixed=1))],       # radar restart sets awake
+    0xF006: [(0xF115, _field(0x80, 7, fixed=0))],       # radar sleep clears it
+    0x0010: [(0xF116, lambda _old, v: int(v))],         # presence timeout
+    0xF013: [(0xF118, lambda _old, v: int(v))],         # light sample interval
+    0xF014: [(0xF11A, lambda _old, v: int(v))],         # temp/humidity sample interval
+    0xF015: [(0xF11C, lambda _old, v: int(v) & 0xFFFF),             # lux pair, low half
+             (0xF11E, lambda _old, v: (int(v) >> 16) & 0xFFFF)],    # and high half
+}
+
+# What a write to the packed byte says on its own, for the case where its mirror cannot
+# be moved because it has never been read.
+DIRECT_VIEWS = {
+    0x0012: lambda v: {0x0012: int(v), 0xFF04: SensitivityLevel(_snap_level(int(v)))},
+    0xF002: lambda v: {0xF002: int(v)},
+    0xF001: lambda v: {0xFF03: True},
+    0xF006: lambda v: {0xFF03: False},
 }
 
 
@@ -293,21 +349,52 @@ class EmotionAirOccupancyCluster(CustomCluster, OccupancySensing):
         appears not to stick even though it did.
 
         We only rewrite the status for attributes we know the shim handles, and only
-        for that one specific status. Any other failure is passed through untouched.
-        The cache is updated to the written value so the entity reflects reality
-        immediately rather than after the next poll.
+        for that one specific status. Any other failure is passed through untouched,
+        and a write the device refused leaves the cache alone. Every write it did act
+        on goes through _accepted(), so the entity reflects reality immediately and
+        goes on doing so after a reload.
         """
         result = await super().write_attributes(
             attributes, manufacturer=manufacturer, **kwargs)
         wanted = {self._aid(a): v for a, v in attributes.items()}
+        refused = set()
         for group in result or []:
             for record in group:
                 if (record.status == Status.UNSUPPORTED_ATTRIBUTE
                         and record.attrid in SHIM_HANDLED):
                     record.status = Status.SUCCESS
-                    if record.attrid in wanted:
-                        self._update_attribute(record.attrid, wanted[record.attrid])
+                elif record.status != Status.SUCCESS:
+                    refused.add(record.attrid)
+        for attr_id, value in wanted.items():
+            if attr_id not in refused:
+                self._accepted(attr_id, value)
         return result
+
+    def _accepted(self, attr_id, value):
+        """Bring the cache in line with a write the device has acted on.
+
+        The cached mirror moves first and the display attributes are then derived from
+        it, exactly as a real read would do. The two therefore cannot disagree, and a
+        cache-only read (which is all ZHA does when it starts or reloads) gives back
+        what was written rather than what the mirror held before.
+        """
+        effects = WRITE_EFFECTS.get(attr_id)
+        if effects is None:                 # nothing is derived from this attribute
+            self._update_attribute(attr_id, value)
+            return
+        for mirror, update in effects:
+            moved = update(self.get(mirror), value)
+            if moved is None:               # packed byte never read, see _field()
+                for view, shown in DIRECT_VIEWS[attr_id](value).items():
+                    self._update_attribute(view, shown)
+            else:
+                self._update_attribute(mirror, moved)
+                self._rederive(mirror, moved)
+
+    def _rederive(self, mirror, value):
+        """Refresh every display attribute that is decoded from one mirror."""
+        for attr_id, decode in VIEWS.get(mirror, ()):
+            self._update_attribute(attr_id, decode(value))
 
     def _aid(self, attr):
         """Resolve an attribute name or id to a numeric id."""
@@ -324,6 +411,10 @@ class EmotionAirOccupancyCluster(CustomCluster, OccupancySensing):
         virtual 0xFFnn) are not readable on the device. The firmware instead publishes
         read-only mirrors of the config block, so translate, read once, and decode.
         A single read of 0xF115 yields sensitivity, frequency and presence monitoring.
+
+        Whatever comes back for a mirror refreshes every display attribute decoded
+        from it, not only the ones asked for, so two views of one setting (the
+        Sensitivity select and the raw threshold, say) cannot drift apart.
         """
         wanted, passthrough = [], []
         for a in attributes:
@@ -340,13 +431,13 @@ class EmotionAirOccupancyCluster(CustomCluster, OccupancySensing):
                 )
             except Exception:            # pre-v1.9 firmware has no such attributes
                 s, f = {}, {src: 0x86 for src in sources}
+            for src, value in s.items():
+                self._rederive(src, value)
             for a in wanted:
                 aid = self._aid(a)
                 src, decode = READ_MAP[aid]
                 if src in s:
-                    value = decode(s[src])
-                    success[aid] = value
-                    self._update_attribute(aid, value)
+                    success[aid] = decode(s[src])
                 else:
                     failure[aid] = f.get(src, 0x86)
 
@@ -355,6 +446,8 @@ class EmotionAirOccupancyCluster(CustomCluster, OccupancySensing):
                 passthrough, allow_cache=allow_cache, only_cache=only_cache,
                 manufacturer=manufacturer, **kwargs
             )
+            for attr, value in s.items():    # a mirror read directly moves its views too
+                self._rederive(self._aid(attr), value)
             success.update(s)
             failure.update(f)
 
@@ -393,13 +486,13 @@ class EmotionAirOccupancyCluster(CustomCluster, OccupancySensing):
             result = await self._write(
                 {"radar_calibrate": passes}, manufacturer=manufacturer, **kwargs)
 
+        # None of the branches below sets a display attribute by hand. _write() does it
+        # through _accepted(), and only for a write the device actually acted on.
         if level is not None:
             # the select is just a friendly face on the raw threshold
-            raw = int(level)
             result = await self._write(
-                {OccupancySensing.AttributeDefs.pir_u_to_o_threshold.name: raw},
+                {OccupancySensing.AttributeDefs.pir_u_to_o_threshold.name: int(level)},
                 manufacturer=manufacturer, **kwargs)
-            self._update_attribute(0xFF04, SensitivityLevel(_snap_level(raw)))
 
         if presence is not None:
             # ON -> radar restart (sets awake bit); OFF -> radar sleep (clears it)
@@ -407,8 +500,10 @@ class EmotionAirOccupancyCluster(CustomCluster, OccupancySensing):
             result = await self._write(
                 {opcode_attr: 1}, manufacturer=manufacturer, **kwargs
             )
-            self._update_attribute(0xFF03, bool(presence))
         if low is not None or high is not None:
+            # One device command carries both thresholds, so the half the user did not
+            # touch is filled in from the cache. That is only safe because _accepted()
+            # keeps the cache in step with the device across reloads.
             if low is None:
                 low = self._attr_cache.get(0xFF01, LUX_LOW_DEFAULT)
             if high is None:
@@ -417,9 +512,6 @@ class EmotionAirOccupancyCluster(CustomCluster, OccupancySensing):
             result = await self._write(
                 {"lux_thresholds": combined}, manufacturer=manufacturer, **kwargs
             )
-            # keep the halves in cache so both entities show what was set
-            self._update_attribute(0xFF01, int(low))
-            self._update_attribute(0xFF02, int(high))
 
         if attrs:
             result = await self._write(
