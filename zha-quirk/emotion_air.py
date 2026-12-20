@@ -46,7 +46,8 @@ were checked by round-tripping them through the vendor app.
       Needs firmware v1.10 or later, which is where the pass-count argument was
       fixed. A pass takes about 22 s, so a scan runs for roughly passes x 22 s.
   "Calibration passes" (1-20)       -> the argument to the scan above
-      Held locally and sent with the next "Learn room", never on its own.
+      Held locally and sent with the next "Learn room", never on its own. Shows 9,
+      the value used when none has been set, until you change it.
   "Restore calibration"             -> AT+INITTH  [disabled by default]
       The vendor app's "Restore", confirmed by pressing it in the app and seeing
       an identical UART signature. MEASURED: it changes nothing. The per-gate
@@ -74,6 +75,13 @@ quirk moves its cached copy of each mirror with every write the device accepts, 
 derives what the entities show from that copy. Without that, a restart would put each
 entity back to the value it had before its last write. A real read of a mirror
 refreshes every entity that depends on it.
+
+Some attributes cannot be read from the sensor at all. Calibration passes exists only in
+this quirk, and the commands (restart, sleep, calibrate, relearn, the lux pair, raw AT)
+take a value and keep nothing to read back. The quirk answers a read of any of those
+itself. Passed on, the sensor would reply "unsupported attribute", ZHA would remember
+that, and it hides the cached value of an attribute it holds as unsupported: Calibration
+passes then reads "unknown" and Learn room falls back to 9 whatever was set.
 
 Install: put this file in the directory referenced by `custom_quirks_path` in your
 configuration.yaml, e.g.
@@ -213,6 +221,17 @@ def _snap_level(raw: int) -> int:
 # attribute table. See "Known issue" in the README.
 SHIM_HANDLED = {0x0010, 0x0012, 0xF001, 0xF002, 0xF005,
                 0xF006, 0xF007, 0xF013, 0xF014, 0xF015, 0xF0FF}
+
+# Attributes the unit cannot be asked for, so a read of one must never go on air. The
+# unit would answer UNSUPPORTED_ATTRIBUTE and zigpy would mark the attribute as
+# unsupported, which hides its cached value from the entity bound to it and from this
+# quirk alike.
+#
+# LOCAL ones exist only in this quirk. They are answered from the cache, which starts
+# from the default given here. WRITE_ONLY ones are commands: the shim acts on the value
+# written (0xFF06 is turned into 0xF005 before it is sent) and keeps nothing to read.
+LOCAL = {0xFF05: CALIBRATION_PASSES_DEFAULT}
+WRITE_ONLY = frozenset({0xF001, 0xF005, 0xF006, 0xF007, 0xF015, 0xF0FF, 0xFF06})
 
 
 class EmotionAirOccupancyCluster(CustomCluster, OccupancySensing):
@@ -390,11 +409,38 @@ class EmotionAirOccupancyCluster(CustomCluster, OccupancySensing):
             else:
                 self._update_attribute(mirror, moved)
                 self._rederive(mirror, moved)
+        # zigpy marked the written attribute as unsupported when it saw the unit's
+        # reply, before that reply was forgiven. A setting is cleared of the mark by
+        # being re-derived just above; a command (the lux pair, restart, sleep) is not.
+        self._unmark(attr_id)
 
     def _rederive(self, mirror, value):
         """Refresh every display attribute that is decoded from one mirror."""
         for attr_id, decode in VIEWS.get(mirror, ()):
             self._update_attribute(attr_id, decode(value))
+
+    def _unmark(self, attr_id):
+        """Withdraw an "unsupported" mark from one of our own attributes.
+
+        Only ever called for attributes the unit does act on, where the mark is wrong.
+        Clearing the attribute is how zigpy is told: it drops the mark, from its
+        database as well, along with a cached value that nothing uses.
+        """
+        if self.is_attribute_unsupported(attr_id):
+            self._update_attribute(attr_id, None)
+
+    def _settle(self):
+        """Make the attributes the unit cannot be asked for tell the truth.
+
+        Runs before every read. ZHA reads from its cache whenever it starts, so this is
+        also what repairs a sensor that ran an earlier version of this quirk, which let
+        those reads through and left the attributes marked as unsupported.
+        """
+        for attr_id, default in LOCAL.items():
+            if self.get(attr_id) is None:        # never set, or hidden behind a mark
+                self._update_attribute(attr_id, default)
+        for attr_id in WRITE_ONLY:
+            self._unmark(attr_id)
 
     def _aid(self, attr):
         """Resolve an attribute name or id to a numeric id."""
@@ -415,12 +461,24 @@ class EmotionAirOccupancyCluster(CustomCluster, OccupancySensing):
         Whatever comes back for a mirror refreshes every display attribute decoded
         from it, not only the ones asked for, so two views of one setting (the
         Sensitivity select and the raw threshold, say) cannot drift apart.
-        """
-        wanted, passthrough = [], []
-        for a in attributes:
-            (wanted if self._aid(a) in READ_MAP else passthrough).append(a)
 
+        Attributes the unit cannot be asked for (LOCAL and WRITE_ONLY) are answered
+        here and never reach the radio.
+        """
+        self._settle()
+
+        wanted, passthrough = [], []
         success, failure = {}, {}
+        for a in attributes:
+            aid = self._aid(a)
+            if aid in READ_MAP:
+                wanted.append(a)
+            elif aid in LOCAL:
+                success[a] = self.get(aid)       # _settle() has seen to it there is one
+            elif aid in WRITE_ONLY:
+                failure[a] = Status.WRITE_ONLY
+            else:
+                passthrough.append(a)
 
         if wanted:
             sources = sorted({READ_MAP[self._aid(a)][0] for a in wanted})
