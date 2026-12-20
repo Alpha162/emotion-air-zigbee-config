@@ -16,7 +16,9 @@ the radar and persist to flash.
 ## Status
 
 Developed and verified against stock firmware v1.1.9, with a ConBee II coordinator and
-Home Assistant 2026.8.
+Home Assistant 2026.8. The quirk was run again on Home Assistant 2026.12 in December 2026,
+and two faults in it were found and fixed then. If you installed it earlier, see
+[If you installed the quirk before December 2026](#if-you-installed-the-quirk-before-december-2026).
 
 | Control | State |
 |---|---|
@@ -45,6 +47,60 @@ Every control has been driven end to end and watched arriving on the radar's UAR
 
 The presence-monitoring switch emits a different opcode in each direction, which is the
 fiddliest mapping in the quirk. Reports of anything behaving otherwise are welcome.
+
+## If you installed the quirk before December 2026
+
+Replace `emotion_air.py` with the current file and reload ZHA. Two faults are fixed.
+
+### Settings went back to their old values after a restart
+
+A write changed what an entity showed but not the cached copy of the read-only attribute
+that the value is read from. ZHA does not ask a sleepy device anything when it starts. It
+reads its cache, and the quirk rebuilt every entity from that stale copy, so each setting
+changed through Home Assistant showed its previous value again after a restart or a ZHA
+reload.
+
+The sensor kept the new value, with one exception. The two lux thresholds travel as a
+single command, and the quirk fills in the one you did not touch from its cache. Changing
+one threshold after a restart therefore sent the stale value of the other: set Light normal
+to 20, restart, set Light bright to 150, and the sensor's Light normal went back to 10.
+
+### Calibration passes read "unknown", and Learn room could ignore it
+
+Calibration passes exists only in the quirk, yet the quirk let ZHA ask the sensor for it.
+The sensor answered `UNSUPPORTED_ATTRIBUTE`, ZHA recorded the attribute as unsupported, and
+ZHA hides the cached value of an attribute it holds that way. Refreshing the entity was
+enough to cause it. Learn room then ran with the default 9 passes, whatever the number had
+been, until the number was set again. The attributes behind the three buttons were marked
+in the same way, with no visible effect.
+
+The quirk now answers for those attributes itself and the sensor is never asked.
+
+### After upgrading
+
+1. Refresh the settings entities of each sensor once (Developer Tools,
+   `homeassistant.update_entity`) and allow a couple of minutes for the device to answer.
+   That is a real read, and it brings every entity back in line with the sensor. Until
+   then an entity can still show a value from before the upgrade.
+2. If you changed one lux threshold on its own while running the old quirk, check both and
+   set them again if they are not what you meant.
+3. Calibration passes needs nothing. It shows 9 until you change it, and the old marks are
+   withdrawn when ZHA starts.
+
+### How these were found and checked
+
+The first fault showed up on a live sensor in September 2026, when a reload put a
+sensitivity setting back and it was taken for the quirk showing a default. The marks were
+found in ZHA's device diagnostics in December 2026. The two consequences, a lux threshold
+being overwritten and Learn room using the wrong pass count, were reproduced in the tests
+and not on hardware.
+
+Both fixes were then checked on live sensors under Home Assistant 2026.12. A lux threshold
+was written and ZHA reloaded two seconds later: the entity kept the new value, and changing
+the other threshold on its own left the first untouched on the sensor. When the second fix
+was loaded, Calibration passes went from "unknown" to 9 on two sensors with nothing else
+changing and the marks were gone from the diagnostics, and on one of them a value set there
+survived a refresh of the entity.
 
 ## What it looks like in Home Assistant
 
@@ -193,6 +249,13 @@ That leads to one ordering trap worth knowing:
 
 Finally, a client-side timeout is not a failed write. The value is still queued and will
 land. Judge a change by reading it back, not by how the write call returned.
+
+An error from ZHA itself is another matter. On Home Assistant 2026.12, two writes made
+straight after a ZHA reload, while the sensor slept, each failed with "device did not
+respond", and a read five minutes later showed that neither had arrived. What worked every
+time it was tried was to read first: read any setting, wait for the answer (one to two
+minutes), then write straight away while the device is still polling quickly. A script that
+changes settings should work in that order and then read the value back.
 
 The same caution applies to reads, and it is easier to get caught by. The first read after
 a quiet period absorbs the wake-up and times out, while everything after it succeeds
@@ -476,6 +539,25 @@ are not.
 Full detail, including every offset and the traps that cost us hours:
 [docs/reverse-engineering.md](docs/reverse-engineering.md) and
 [docs/ota-format.md](docs/ota-format.md).
+
+## Tests
+
+`tests/test_quirk.py` covers the quirk's handling of ZHA's attribute cache, which is where
+both December 2026 faults were. It needs an environment with `zha` and `zha-quirks`
+installed, and neither a sensor nor Home Assistant:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Everything above the radio is real, including zigpy's handling of each reply. The sensor is
+a small model of firmware v1.10 that acts on a write and then answers
+`UNSUPPORTED_ATTRIBUTE`, as the real one does. One group of tests goes further and runs
+zigpy on a real database with zha's own quirk resolver: it writes a setting, shuts zigpy
+down, starts it again from the file and reads the way ZHA does at start-up.
+
+The suite passes on zha 2.1.0, 2.2.0 and 2.5.2. Home Assistant 2026.8.2 ships the first of
+those and 2026.12.2 the last.
 
 ## Other firmware versions
 
