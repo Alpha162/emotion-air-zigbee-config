@@ -248,7 +248,10 @@ the radar. Everything else is recoverable with `AT+RESET`.
 
 ### What `AT+FREQ` probably does
 
-This one is still unknown. The evidence:
+LinknLink have since described it in two ways that do not agree. Their ZHA quirk calls it
+the radar's sample rate, with the values 0.5, 1, 2, 4 and 8 Hz for 0 to 4. Their Zigbee2MQTT
+converter calls it a frequency band index. What follows is what we could work out before
+that, from firmware 1.1.9 alone. The evidence:
 
 - The firmware accepts 0 to 4, stores it in config `+0x15` bits 0-2, sends
   `AT+FREQ=<digit>`, and defaults to `0`.

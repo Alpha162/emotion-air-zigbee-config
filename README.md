@@ -1,8 +1,13 @@
 # eMotion Air Zigbee configuration firmware
 
+> [!IMPORTANT]
+> LinknLink's own firmware now does nearly all of this. From version 1.2.7 the sensor takes
+> its settings over Zigbee with no patching, so use theirs. This repository is kept for
+> reference. See [Use LinknLink's firmware instead](#use-linknlinks-firmware-instead).
+
 Patched firmware and a ZHA quirk that let you configure a LinknLink eMotion Air presence
-sensor from Home Assistant over Zigbee. Stock firmware exposes those settings over BLE
-only, through the vendor app, so they are unreachable from ZHA.
+sensor from Home Assistant over Zigbee. Stock firmware 1.1.9 exposes those settings over
+BLE only, through the vendor app, so they are unreachable from ZHA.
 
 With this you get entities for radar sensitivity, presence timeout, sample intervals and
 lux thresholds, reading the device's real current values and writing changes that reach
@@ -12,6 +17,54 @@ the radar and persist to flash.
 > trademarks, used here only to say what this is compatible with.
 
 ---
+
+## Use LinknLink's firmware instead
+
+LinknLink's version covers sensitivity, presence timeout, radar on and off, both sample
+intervals and both lux thresholds. It also reports single, double, triple and long presses
+of the button. In December 2026 we moved one of our own sensors from this firmware to their
+1.3.0, on Home Assistant 2026.12, and the settings stored on the sensor survived.
+
+1. Update the sensor with the LinknLink app. Hold the button for about 10 seconds for
+   Bluetooth, connect to it, and take the update if the app offers 1.2.7 or newer. It did
+   not offer one to a sensor running our build, probably because ours calls itself 1.5.0.
+   The app's manual firmware update worked. It needs the image without the 62-byte Zigbee
+   wrapper it is published in. LinknLink keep 1.3.0 in
+   [linknlink/aiolinknlink](https://github.com/linknlink/aiolinknlink/tree/main/custom_components/linknlink/zigpy_ota),
+   and this removes the wrapper:
+
+   ```bash
+   python3 -c "import sys; open(sys.argv[2], 'wb').write(open(sys.argv[1], 'rb').read()[62:])" downloaded.zigbee for_the_app.bin
+   ```
+
+   When it finishes, leave the battery in and the sensor alone for five minutes. Its first
+   start also updates the radar module.
+2. Zigbee2MQTT supports the settings already. ZHA needs LinknLink's quirk until
+   [their request to add it](https://github.com/zigpy/zha-device-handlers/pull/5973) is
+   merged. Their [page for ZHA](https://github.com/linknlinkiot/emotionair) explains where it
+   goes, and the newest copy is in
+   [linknlink/aiolinknlink](https://github.com/linknlink/aiolinknlink/tree/main/custom_components/linknlink/zha_quirks).
+3. Pair the sensor. If it was already paired, delete it from ZHA first, or the new settings
+   will not appear.
+
+### If you have sensors on our firmware
+
+Update `emotion_air.py` from this repository before you move any of them. The version
+published before 23 December 2026 also attached itself to LinknLink's newer firmware, where
+its controls did nothing. The current one applies to our builds only, so it can sit in the
+same folder as LinknLink's quirk, under a different file name, while you move sensors over
+one at a time.
+
+### What is still only here
+
+- Learn room, Restart radar and raw radar commands from Home Assistant. LinknLink's Zigbee
+  settings do not include them, though their app can run the room calibration over
+  Bluetooth.
+- The write-ups of how the sensor works:
+  [docs/reverse-engineering.md](docs/reverse-engineering.md) and
+  [docs/ota-format.md](docs/ota-format.md). Both describe firmware 1.1.9.
+
+Everything below describes our firmware.
 
 ## Status
 
@@ -50,7 +103,9 @@ fiddliest mapping in the quirk. Reports of anything behaving otherwise are welco
 
 ## If you installed the quirk before December 2026
 
-Replace `emotion_air.py` with the current file and reload ZHA. Two faults are fixed.
+Replace `emotion_air.py` with the current file and reload ZHA. Two faults are fixed. A
+third change keeps the quirk off LinknLink's own firmware, and is described under
+[If you have sensors on our firmware](#if-you-have-sensors-on-our-firmware).
 
 ### Settings went back to their old values after a restart
 
@@ -132,7 +187,7 @@ quirk's docstring. Rename anything you like in the HA UI.
 | Climate interval | (no radar command) | Same trade-off, clamped below 10 s |
 | Light normal, Light bright | one command for both | The lux boundaries the device reports against. A single device command sets the pair, so the quirk composes them. Bright 11 to 60000 lx, normal below it. The vendor app's bright slider runs to 60000 lx with no text entry, which makes precise values nearly impossible; the ranges here are the same but typeable |
 | Presence monitoring | on `AT+RESET`, off `AT+SLEEP` | Powers the radar down entirely. No single toggle exists, hence two opcodes. Off also freezes the occupancy sensor, see below |
-| Radar frequency | `AT+FREQ=<0..4>` | Meaning unknown, so disabled by default. Probably an RF channel, see below |
+| Radar frequency | `AT+FREQ=<0..4>` | Not settled, so disabled by default. LinknLink describe it in two different ways, see below |
 | Learn room | `AT+CALI=<n>` | The calibration scan, run with the room empty. Uses the Calibration passes value, default 9 |
 | Restore calibration | `AT+INITTH` | The app's "Restore". Measured to change nothing (see below), so do not rely on it to undo a scan |
 | Restart radar | `AT+RESET` | Harmless, and also re-enables presence monitoring |
@@ -165,6 +220,12 @@ number.
 <img src="docs/images/ha-sensitivity.png" alt="The Sensitivity select open in Home Assistant, offering High, Medium and Low, with Medium currently selected" width="380">
 
 ### Radar frequency, and phantom presence with multiple sensors
+
+LinknLink have since described this setting themselves, in two ways that do not agree.
+Their ZHA quirk calls it the radar's sample rate and names the five values 0.5, 1, 2, 4 and
+8 Hz. Their Zigbee2MQTT converter calls it a frequency band index. The sample rate is the
+more specific of the two, and it casts doubt on our own guess, which is the rest of this
+section.
 
 `AT+FREQ` takes 0 to 4 and its meaning is not documented anywhere we could find. In the
 radar's command table it sits with `GAIN` and `HW`, the RF and hardware group, rather than
@@ -239,6 +300,10 @@ That looked at first like a way to flush a queued command: a write that had been
 to get anything delivered at all, while those same presses arrived at the coordinator
 without trouble. So a press proves the device is alive and transmitting, but it does not
 reliably open a receive window. Treat it as a diagnostic, not a fix.
+
+The firmware explains why. In 1.1.9, and so in ours, the sensor only starts listening often
+while it is joining a network. Otherwise it checks for messages every 30 seconds, whatever
+you press. LinknLink's 1.3.0 listens for ten seconds after a press.
 
 That leads to one ordering trap worth knowing:
 
@@ -504,18 +569,22 @@ native WinRT, because `bleak` loses the connection race with this device. Takes 
 
 ## Rolling back
 
-Either path works:
-
 ```bash
 # over BLE: unconditional, no version check
 python3 tools/ble_flash.py your_stock_1.1.9.bin --addr AA:BB:CC:DD:EE:FF --go
 
-# over Zigbee: stamp the stock image with a HIGHER version so ZHA offers it
-python3 tools/make_ota.py your_stock_1.1.9.bin stock_restore.ota 0x101D3001
+# over Zigbee: stamp the stock image with a version above v1.10 (0x101E3001) so ZHA offers it
+python3 tools/make_ota.py your_stock_1.1.9.bin stock_restore.ota 0x101F3001
 ```
 
+The first has been done on hardware. The second has only been checked against zigpy, which
+offers the image to a sensor on v1.10.
+
 The firmware accepts any version that differs from the running one, so a downgrade can be
-delivered as an upgrade without touching the hardware.
+delivered as an upgrade without touching the hardware. ZHA is stricter and only sends an
+image newer than the one installed, which is why the number has to go up. It also offers
+the highest version in the folder to every eMotion Air you have, so add this file when you
+want it and take it out afterwards.
 
 ---
 
@@ -565,6 +634,8 @@ Everything is pinned to stock v1.1.9 (215,860 bytes). `build.py` refuses to patc
 whose hook pointer and attribute table are not where it expects, rather than producing a
 broken image. To port to another build you need to relocate the handful of addresses in
 [docs/reverse-engineering.md](docs/reverse-engineering.md). The technique is unchanged.
+LinknLink's 1.2.4 and later already have Zigbee settings of their own, so there is nothing
+to gain by porting it to those.
 
 ## Licence
 
