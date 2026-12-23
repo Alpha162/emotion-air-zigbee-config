@@ -582,11 +582,19 @@ class EmotionAirOccupancyCluster(CustomCluster, OccupancySensing):
 # Only apply to units running the patched firmware. A stock device would show all of
 # these controls and silently ignore every write, which is worse than not offering them.
 # Stock 1.1.9 reports 0x10193001; our builds report 0x101A3001 and up.
+#
+# The maximum is there for the same reason. From 1.2.4 (0x10243001) LinknLink's own
+# firmware takes its settings over Zigbee on a cluster of its own, 0xFC00, and does not
+# know the attributes written here. It needs LinknLink's quirk, not this one. The limit
+# is where their 1.2.0 would be, and is itself excluded.
 MIN_PATCHED_FW = 0x101A3001
+MAX_PATCHED_FW = 0x10203001
 
 (
     QuirkBuilder(MANUFACTURER, MODEL)
-    .firmware_version_filter(min_version=MIN_PATCHED_FW, allow_missing=False)
+    .firmware_version_filter(
+        min_version=MIN_PATCHED_FW, max_version=MAX_PATCHED_FW, allow_missing=False
+    )
     .replaces(EmotionAirOccupancyCluster)
     # ZHA auto-creates its own number for pir_o_to_u_delay ("Occupied to unoccupied
     # delay"), duplicating our "Presence timeout". Suppress just that one. This is

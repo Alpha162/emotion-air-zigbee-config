@@ -456,26 +456,15 @@ class NoRadio(zigpy.application.ControllerApplication):
         pass
 
 
-class RealRestart(Case):
-    """The same promises, through zigpy's database and zha's own quirk resolver.
+class RealZigpy(Case):
+    """zigpy on a real database, with zha's own quirk resolver and nothing on the radio."""
 
-    QuirkCase.reload() repeats the cache-only read ZHA makes when it starts. A real restart
-    also throws the cache away and rebuilds it from zigbee.db. Each test here starts zigpy on
-    a real database, writes through the quirk, shuts zigpy down straight away, starts it
-    again from the same file and only then makes that read.
-    """
-
-    async def asyncSetUp(self):
-        self.unit = FakeUnit()
+    def use_database(self):
         folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(folder.cleanup)
         self.database = str(pathlib.Path(folder.name) / "zigbee.db")
         self.app = self.unwire = None
         self.addAsyncCleanup(self.stop)
-        await self.start()
-        self.pair()
-        self.find_cluster()
-        await self.cluster.read_attributes(SHOWN)       # Home Assistant has read the unit once
 
     async def start(self):
         """Start zigpy on the database the way zha's gateway does."""
@@ -492,7 +481,7 @@ class RealRestart(Case):
             await self.app.shutdown()
             self.app = None
 
-    def pair(self):
+    def pair(self, firmware=quirk.MIN_PATCHED_FW):
         """Put a freshly interviewed eMotion Air on the network."""
         device = self.app.add_device(IEEE, 0x1234)
         device.node_desc = zdo_t.NodeDescriptor(
@@ -512,10 +501,28 @@ class RealRestart(Case):
         endpoint.add_output_cluster(OnOff.cluster_id)
         basic.update_attribute(Basic.AttributeDefs.manufacturer.id, quirk.MANUFACTURER)
         basic.update_attribute(Basic.AttributeDefs.model.id, quirk.MODEL)
-        ota.update_attribute(Ota.AttributeDefs.current_file_version.id, quirk.MIN_PATCHED_FW)
+        ota.update_attribute(Ota.AttributeDefs.current_file_version.id, firmware)
         device.manufacturer, device.model = quirk.MANUFACTURER, quirk.MODEL
         device.status = zigpy.device.Status.ENDPOINTS_INIT
         self.app.device_initialized(device)
+
+
+class RealRestart(RealZigpy):
+    """The same promises, through zigpy's database and zha's own quirk resolver.
+
+    QuirkCase.reload() repeats the cache-only read ZHA makes when it starts. A real restart
+    also throws the cache away and rebuilds it from zigbee.db. Each test here starts zigpy on
+    a real database, writes through the quirk, shuts zigpy down straight away, starts it
+    again from the same file and only then makes that read.
+    """
+
+    async def asyncSetUp(self):
+        self.unit = FakeUnit()
+        self.use_database()
+        await self.start()
+        self.pair()
+        self.find_cluster()
+        await self.cluster.read_attributes(SHOWN)       # Home Assistant has read the unit once
 
     def find_cluster(self):
         """Take the cluster zha's resolver built, and answer its radio traffic."""
@@ -588,6 +595,35 @@ class RealRestart(Case):
         await self.restart(zha_reads=False)
         self.assertEqual(self.marked(), [])
         self.assertEqual(self.shown(PASSES), 9)
+
+
+class FirmwareTheQuirkAppliesTo(RealZigpy):
+    """Which sensors get these controls, asked of zha's own resolver.
+
+    On any other firmware the controls would appear and do nothing. A write would even look
+    successful, because the quirk forgives the UNSUPPORTED_ATTRIBUTE reply it would get.
+    """
+
+    async def applies_to(self, firmware):
+        self.use_database()
+        await self.start()
+        self.pair(firmware)
+        cluster = self.app.get_device(IEEE).endpoints[1].in_clusters[OCCUPANCY]
+        await self.stop()
+        return type(cluster).__name__ == "EmotionAirOccupancyCluster"
+
+    async def test_our_own_builds_get_the_controls(self):
+        for firmware in (0x101A3001, 0x101C3001, 0x101E3001):       # v1.8, v1.9, v1.10
+            with self.subTest(firmware=hex(firmware)):
+                self.assertTrue(await self.applies_to(firmware))
+
+    async def test_stock_firmware_does_not(self):
+        self.assertFalse(await self.applies_to(0x10193001))         # 1.1.9
+
+    async def test_linknlink_firmware_with_its_own_zigbee_settings_does_not(self):
+        for firmware in (0x10243001, 0x10273001, 0x10303001):       # 1.2.4, 1.2.7, 1.3.0
+            with self.subTest(firmware=hex(firmware)):
+                self.assertFalse(await self.applies_to(firmware))
 
 
 class Imports(unittest.TestCase):
