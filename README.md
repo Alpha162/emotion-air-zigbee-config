@@ -22,8 +22,8 @@ the radar and persist to flash.
 
 LinknLink's version covers sensitivity, presence timeout, radar on and off, both sample
 intervals and both lux thresholds. It also reports single, double, triple and long presses
-of the button. In December 2026 we moved one of our own sensors from this firmware to their
-1.3.0, on Home Assistant 2026.12, and the settings stored on the sensor survived.
+of the button. In December 2026 we moved all three of our own sensors from this firmware to
+their 1.3.0, on Home Assistant 2026.12, and the settings stored on each of them survived.
 
 1. Update the sensor with the LinknLink app. Hold the button for about 10 seconds for
    Bluetooth, connect to it, and take the update if the app offers 1.2.7 or newer. It did
@@ -44,8 +44,11 @@ of the button. In December 2026 we moved one of our own sensors from this firmwa
    merged. Their [page for ZHA](https://github.com/linknlinkiot/emotionair) explains where it
    goes, and the newest copy is in
    [linknlink/aiolinknlink](https://github.com/linknlink/aiolinknlink/tree/main/custom_components/linknlink/zha_quirks).
-3. Pair the sensor. If it was already paired, delete it from ZHA first, or the new settings
-   will not appear.
+3. Pair the sensor. If it was already paired, delete it from ZHA first. On Home Assistant
+   2026.12 the Reconfigure button also brings up the new settings, but it leaves the old
+   quirk's controls behind as dead entries. After deleting and pairing again, the presence,
+   light, temperature, humidity and battery entities came back under their old names, so
+   automations that use them carried on working.
 
 ### If you have sensors on our firmware
 
@@ -99,7 +102,7 @@ Every control has been driven end to end and watched arriving on the radar's UAR
 | Raw AT, `AT+HW` | `AT+HW`, verbatim |
 
 The presence-monitoring switch emits a different opcode in each direction, which is the
-fiddliest mapping in the quirk. Reports of anything behaving otherwise are welcome.
+fiddliest mapping in the quirk.
 
 ## If you installed the quirk before December 2026
 
